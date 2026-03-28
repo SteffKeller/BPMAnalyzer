@@ -1,4 +1,3 @@
-// src/main.cpp
 #include <M5Atom.h>
 #include "driver/i2s.h"
 #include "driver/adc.h"
@@ -16,8 +15,16 @@ float env        = 0.0f;
 float prevEnv    = 0.0f;
 float avgOnset   = 0.0f;
 
-const float envDecay   = 0.9f;
-const float onsetAlpha = 0.99f;
+const float onsetAlpha = 0.99f;   // Glättung der Onset-Energie
+
+// --- einfacher Bandpass (IIR 1. Ordnung Hoch + Tiefpass) ---
+float hp_y = 0.0f;
+float hp_prev_x = 0.0f;
+const float hp_alpha = 0.95f;     // Hochpass: y = a*(y + x - x_prev)  (~80-100Hz bei 11kHz grob)
+
+// Tiefpass als einfacher 1st-order Filter
+float lp_y = 0.0f;
+const float lp_alpha = 0.1f;      // kleiner => niedrigere Grenzfrequenz (~200-300Hz grob)
 
 // --- Beat-Tracking / BPM ---
 uint32_t lastBeatTime = 0;
@@ -30,9 +37,12 @@ int intervalCount = 0;
 float currentBPM   = 0.0f;
 float pendingBPM   = 0.0f;   // wird beim Scroll-Durchlauf-Ende übernommen
 
-// Intervallgrenzen für 60–200 BPM
-const uint32_t MIN_INTERVAL_MS = 300;   // ~200 BPM -> 300 ms
-const uint32_t MAX_INTERVAL_MS = 1100;  // ~54 BPM -> 1100 ms
+// Zielbereich 60–200 BPM -> 300..1000 ms
+const uint32_t MIN_INTERVAL_MS = 300;
+const uint32_t MAX_INTERVAL_MS = 1000;
+
+// Refraktärzeit (keine neuen Beats akzeptieren)
+const uint32_t REFRACTORY_MS = 250;
 
 // --- Textfarben / Beat-Flash ---
 uint32_t textColorBase = (uint32_t(0)   << 16) | (uint32_t(180) << 8) | 0;   // grün
@@ -255,38 +265,43 @@ void loop() {
 
   int sample_count = bytes_read / sizeof(int16_t);
 
-  uint64_t sumSq = 0;
   float onsetSum = 0.0f;
 
   for (int i = 0; i < sample_count; i++) {
     int16_t raw = buffer[i] & 0x0FFF;
     float x = (float)raw - 2048.0f;
-    float y = x;  // Highpass aktuell aus
 
+    // Hochpass 1. Ordnung
+    float hp = hp_alpha * (hp_y + x - hp_prev_x);
+    hp_prev_x = x;
+    hp_y = hp;
+
+    // Tiefpass 1. Ordnung
+    lp_y = lp_y + lp_alpha * (hp - lp_y);
+    float y = lp_y;
+
+    // Envelope-Follower (Attack kurz, Release länger)
     float absx = fabsf(y);
-    env = (1.0f - envDecay) * absx + envDecay * env;
+    float attack = 0.3f;
+    float release = 0.99f;
+    if (absx > env) env = attack * absx + (1.0f - attack) * env;
+    else            env = release * env + (1.0f - release) * absx;
 
     float diff = env - prevEnv;
     if (diff < 0.0f) diff = 0.0f;
     onsetSum += diff;
     prevEnv = env;
-
-    int centered = (int)y;
-    sumSq += (uint64_t)(centered * centered);
   }
 
   float onsetVal = onsetSum / sample_count;
   avgOnset = onsetAlpha * avgOnset + (1.0f - onsetAlpha) * onsetVal;
 
-  float threshold = avgOnset * 1.1f;
+  float threshold = avgOnset * 1.3f;
   if (threshold < 0.5f) threshold = 0.5f;
-
-  bool onsetDetected = (onsetVal > threshold);
 
   uint32_t nowMs = millis();
 
-  float rms = sqrtf((float)sumSq / sample_count);
-  (void)rms; // aktuell nur fürs Debug
+  bool onsetDetected = (onsetVal > threshold);
 
   // Beat-Flash-Farbe ggf. zurück auf grün
   if (currentTextColor == textColorBeat &&
@@ -297,43 +312,47 @@ void loop() {
   // Laufschrift mit aktueller Textfarbe
   updateScroll(nowMs, currentTextColor);
 
-  // Beat-Detection / BPM mit Median der letzten Intervalle
+  // Beat-Detection / BPM mit Refraktärzeit + Median-Intervallen
   if (onsetDetected) {
-    if (lastBeatTime != 0) {
-      uint32_t dt = nowMs - lastBeatTime;
-      if (dt >= MIN_INTERVAL_MS && dt <= MAX_INTERVAL_MS) {
-        // Intervall in Ringpuffer
-        intervals[intervalIndex] = dt;
-        intervalIndex = (intervalIndex + 1) % MAX_INTERVALS;
-        if (intervalCount < MAX_INTERVALS) intervalCount++;
+    bool refractory = (lastBeatTime != 0 && (nowMs - lastBeatTime) < REFRACTORY_MS);
 
-        if (intervalCount >= 3) {
-          float medDt = medianIntervalMs();           // [web:107]
-          float bpm = 60000.0f / medDt;
+    if (!refractory) {
+      if (lastBeatTime != 0) {
+        uint32_t dt = nowMs - lastBeatTime;
+        if (dt >= MIN_INTERVAL_MS && dt <= MAX_INTERVAL_MS) {
+          // Intervall in Ringpuffer
+          intervals[intervalIndex] = dt;
+          intervalIndex = (intervalIndex + 1) % MAX_INTERVALS;
+          if (intervalCount < MAX_INTERVALS) intervalCount++;
 
-          // auf 60..200 clippen
-          if (bpm < 60.0f) bpm *= 2.0f;
-          if (bpm > 200.0f) bpm *= 0.5f;
+          if (intervalCount >= 3) {
+            float medDt = medianIntervalMs();   // robust gegen Ausreißer
+            float bpm = 60000.0f / medDt;
 
-          const float bpmAlpha = 0.3f;
-          if (currentBPM <= 0.0f) currentBPM = bpm;
-          else currentBPM = bpmAlpha * currentBPM + (1.0f - bpmAlpha) * bpm;
+            // grob auf 60..200 bringen (Verdopplung/Halbierung)
+            while (bpm < 60.0f)  bpm *= 2.0f;
+            while (bpm > 200.0f) bpm *= 0.5f;
 
-          pendingBPM = currentBPM;
+            const float bpmAlpha = 0.4f;
+            if (currentBPM <= 0.0f) currentBPM = bpm;
+            else currentBPM = bpmAlpha * currentBPM + (1.0f - bpmAlpha) * bpm;
+
+            pendingBPM = currentBPM;
+          }
         }
       }
-    }
-    lastBeatTime = nowMs;
+      lastBeatTime = nowMs;
 
-    // Beat-Flash: Schriftfarbe kurz auf rot
-    currentTextColor = textColorBeat;
-    lastBeatFlashMs = nowMs;
+      // Beat-Flash: Schriftfarbe kurz auf rot
+      currentTextColor = textColorBeat;
+      lastBeatFlashMs = nowMs;
+    }
   }
 
   static uint32_t lastPrint = 0;
   if (nowMs - lastPrint > 500) {
     lastPrint = nowMs;
-    Serial.printf("onset=%.3f avgOnset=%.3f thr=%.3f BPM=%.1f RMS=%.1f\n",
-                  onsetVal, avgOnset, threshold, currentBPM, rms);
+    Serial.printf("onset=%.3f avgOnset=%.3f thr=%.3f BPM=%.1f\n",
+                  onsetVal, avgOnset, threshold, currentBPM);
   }
 }
