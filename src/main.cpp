@@ -31,7 +31,7 @@ int beatIndex = 0;
 
 bool haveFirstBeat = false;
 uint32_t lastBeatTime = 0;
-const uint32_t minBeatIntervalMs = 250;    // ~240 BPM max [web:104]
+const uint32_t minBeatIntervalMs = 400;    // ~240 BPM max [web:104]
 const uint32_t maxBeatIntervalMs = 1500;   // ~40 BPM min
 
 float currentBPM = 0.0f;
@@ -39,39 +39,59 @@ float currentBPM = 0.0f;
 // ----------------------------------------------------------
 // Hilfsfunktion: BPM auf 5x5-LED-Matrix als Balken darstellen
 // ----------------------------------------------------------
+
+// 3x5 Font für Ziffern 0-9, je Zeile 3 Bits (LSB = linkes Pixel)
+const uint8_t digitFont[10][5] = {
+  {0b111, 0b101, 0b101, 0b101, 0b111}, // 0
+  {0b010, 0b110, 0b010, 0b010, 0b111}, // 1
+  {0b111, 0b001, 0b111, 0b100, 0b111}, // 2
+  {0b111, 0b001, 0b111, 0b001, 0b111}, // 3
+  {0b101, 0b101, 0b111, 0b001, 0b001}, // 4
+  {0b111, 0b100, 0b111, 0b001, 0b111}, // 5
+  {0b111, 0b100, 0b111, 0b101, 0b111}, // 6
+  {0b111, 0b001, 0b001, 0b001, 0b001}, // 7
+  {0b111, 0b101, 0b111, 0b101, 0b111}, // 8
+  {0b111, 0b101, 0b111, 0b001, 0b111}  // 9
+};
+
+// Hilfsfunktion: eine Ziffer an x-Offset zeichnen (3 Spalten breit)
+void drawDigit(uint8_t digit, int xOffset, uint32_t color) {
+  if (digit > 9) return;
+  for (int y = 0; y < 5; y++) {
+    uint8_t row = digitFont[digit][y];
+    for (int x = 0; x < 3; x++) {
+      if (row & (1 << (2 - x))) { // Bit 2..0
+        int xx = x + xOffset;
+        if (xx < 0 || xx >= 5) continue;
+        int idx = y * 5 + xx;    // Zeile*5 + Spalte [web:53]
+        M5.dis.drawpix(idx, color);
+      }
+    }
+  }
+}
+
 void displayBPM(float bpm) {
-  if (bpm < 40.0f || bpm > 200.0f) {
-    // ungültig oder noch nicht stabil -> alle aus
+  if (bpm < 40.0f || bpm > 199.0f) {
     M5.dis.fillpix(0x000000);
     return;
   }
 
   int bpmInt = (int)(bpm + 0.5f);
-  int tens   = bpmInt / 10;      // z.B. 128 -> 12
-  int ones   = bpmInt % 10;
+  if (bpmInt > 199) bpmInt = 199;
 
-  // Zehner grob auf 1..5 Spalten mappen (für 60..180 BPM) [web:11]
-  int bars = tens - 5;           // 6->1, 10->5
-  if (bars < 1) bars = 1;
-  if (bars > 5) bars = 5;
+  int tens = (bpmInt / 10) % 10;   // Zehner
+  int ones = bpmInt % 10;          // Einer
 
-  // Einer auf Helligkeit 50..255
-  int brightness = 50 + ones * 20;
-  if (brightness > 255) brightness = 255;
-  uint32_t color = ((uint32_t)brightness << 8);  // grün [web:53]
+  // Helligkeit aus BPM (optional leicht variieren)
+  int brightness = 180;
+  uint32_t color = ((uint32_t)brightness << 8); // grün [web:53]
 
-  // 5x5-Matrix vollständig löschen
   M5.dis.fillpix(0x000000);
 
-  // Spalten 0..bars-1 von unten nach oben füllen
-  for (int x = 0; x < bars; x++) {
-    for (int y = 0; y < 5; y++) {
-      int idx = y * 5 + x;       // M5Atom: Zeile*5 + Spalte [web:53]
-      M5.dis.drawpix(idx, color);
-    }
-  }
+  // Layout: Zehner links (Spalten 0-2), Einer rechts (Spalten 2-4, überlappen eine Spalte)
+  drawDigit(tens, 0, color);  // xOffset=0
+  drawDigit(ones, 2, color);  // xOffset=2
 }
-
 // ----------------------------------------------------------
 // I2S + interner ADC initialisieren
 // ----------------------------------------------------------
