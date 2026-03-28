@@ -20,12 +20,19 @@ const float envDecay   = 0.9f;
 const float onsetAlpha = 0.99f;
 
 // --- Beat-Tracking / BPM ---
-uint32_t lastBeatTime      = 0;
-const uint32_t minBeatIntervalMs = 400;    // ~150 BPM max
-const uint32_t maxBeatIntervalMs = 1500;   // ~40 BPM min
+uint32_t lastBeatTime = 0;
+// Intervalle in ms
+const int MAX_INTERVALS = 6;
+uint32_t intervals[MAX_INTERVALS] = {0};
+int intervalIndex = 0;
+int intervalCount = 0;
 
 float currentBPM   = 0.0f;
-float pendingBPM   = 0.0f;   // wird beim Durchlauf-Ende auf den Text übernommen
+float pendingBPM   = 0.0f;   // wird beim Scroll-Durchlauf-Ende übernommen
+
+// Intervallgrenzen für 60–200 BPM
+const uint32_t MIN_INTERVAL_MS = 300;   // ~200 BPM -> 300 ms
+const uint32_t MAX_INTERVAL_MS = 1100;  // ~54 BPM -> 1100 ms
 
 // --- Textfarben / Beat-Flash ---
 uint32_t textColorBase = (uint32_t(0)   << 16) | (uint32_t(180) << 8) | 0;   // grün
@@ -43,7 +50,6 @@ struct Glyph {
 };
 
 const Glyph glyphs[] = {
-  // schlanker 5x5-Font
   {'0', {0b01110,
          0b10001,
          0b10001,
@@ -128,7 +134,6 @@ void updateScroll(uint32_t nowMs, uint32_t color) {
   if (nowMs - lastScrollMs < scrollIntervalMs) return;
   lastScrollMs = nowMs;
 
-  // Gesamtbreite berechnen
   int totalWidth = 0;
   for (int i = 0; i < scrollText.length(); i++) {
     const Glyph* g = findGlyph(scrollText[i]);
@@ -167,6 +172,33 @@ void updateScroll(uint32_t nowMs, uint32_t color) {
       setScrollBPM(pendingBPM);
       pendingBPM = 0.0f;
     }
+  }
+}
+
+// ----------------------------------------------------------
+// Median-Funktion für kleine Arrays
+// ----------------------------------------------------------
+float medianIntervalMs() {
+  if (intervalCount == 0) return 0.0f;
+  int n = intervalCount;
+  uint32_t tmp[MAX_INTERVALS];
+  for (int i = 0; i < n; i++) tmp[i] = intervals[i];
+
+  // einfache Bubble-Sort, n<=6
+  for (int i = 0; i < n - 1; i++) {
+    for (int j = 0; j < n - 1 - i; j++) {
+      if (tmp[j] > tmp[j + 1]) {
+        uint32_t t = tmp[j];
+        tmp[j] = tmp[j + 1];
+        tmp[j + 1] = t;
+      }
+    }
+  }
+
+  if (n % 2 == 1) {
+    return (float)tmp[n / 2];
+  } else {
+    return 0.5f * ((float)tmp[n / 2 - 1] + (float)tmp[n / 2]);
   }
 }
 
@@ -254,10 +286,7 @@ void loop() {
   uint32_t nowMs = millis();
 
   float rms = sqrtf((float)sumSq / sample_count);
-  float norm = rms / 1500.0f;
-  if (norm > 1.0f) norm = 1.0f;
-  uint8_t rmsBright = (uint8_t)(norm * 255.0f);
-  (void)rmsBright; // derzeit ungenutzt
+  (void)rms; // aktuell nur fürs Debug
 
   // Beat-Flash-Farbe ggf. zurück auf grün
   if (currentTextColor == textColorBeat &&
@@ -268,18 +297,30 @@ void loop() {
   // Laufschrift mit aktueller Textfarbe
   updateScroll(nowMs, currentTextColor);
 
-  // Beat-Detection / BPM (nur letztes Intervall)
+  // Beat-Detection / BPM mit Median der letzten Intervalle
   if (onsetDetected) {
-    uint32_t dt = nowMs - lastBeatTime;
-    if (lastBeatTime != 0 && dt > minBeatIntervalMs && dt < maxBeatIntervalMs) {
-      float bpm = 60000.0f / (float)dt;  // ms -> BPM
+    if (lastBeatTime != 0) {
+      uint32_t dt = nowMs - lastBeatTime;
+      if (dt >= MIN_INTERVAL_MS && dt <= MAX_INTERVAL_MS) {
+        // Intervall in Ringpuffer
+        intervals[intervalIndex] = dt;
+        intervalIndex = (intervalIndex + 1) % MAX_INTERVALS;
+        if (intervalCount < MAX_INTERVALS) intervalCount++;
 
-      if (bpm >= 40.0f && bpm <= 220.0f) {
-        const float bpmAlpha = 0.3f;   // reagiert schnell
-        if (currentBPM <= 0.0f) currentBPM = bpm;
-        else currentBPM = bpmAlpha * currentBPM + (1.0f - bpmAlpha) * bpm;
+        if (intervalCount >= 3) {
+          float medDt = medianIntervalMs();           // [web:107]
+          float bpm = 60000.0f / medDt;
 
-        pendingBPM = currentBPM;
+          // auf 60..200 clippen
+          if (bpm < 60.0f) bpm *= 2.0f;
+          if (bpm > 200.0f) bpm *= 0.5f;
+
+          const float bpmAlpha = 0.3f;
+          if (currentBPM <= 0.0f) currentBPM = bpm;
+          else currentBPM = bpmAlpha * currentBPM + (1.0f - bpmAlpha) * bpm;
+
+          pendingBPM = currentBPM;
+        }
       }
     }
     lastBeatTime = nowMs;
