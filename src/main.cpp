@@ -20,16 +20,19 @@ const float envDecay   = 0.9f;
 const float onsetAlpha = 0.99f;
 
 // --- Beat-Tracking / BPM ---
-const int MAX_BEATS = 16;
-uint32_t beatTimes[MAX_BEATS] = {0};
-int beatIndex = 0;
-
-bool haveFirstBeat = false;
-uint32_t lastBeatTime = 0;
+uint32_t lastBeatTime      = 0;
 const uint32_t minBeatIntervalMs = 400;    // ~150 BPM max
 const uint32_t maxBeatIntervalMs = 1500;   // ~40 BPM min
 
-float currentBPM = 0.0f;
+float currentBPM   = 0.0f;
+float pendingBPM   = 0.0f;   // wird beim Durchlauf-Ende auf den Text übernommen
+
+// --- Textfarben / Beat-Flash ---
+uint32_t textColorBase = (uint32_t(0)   << 16) | (uint32_t(180) << 8) | 0;   // grün
+uint32_t textColorBeat = (uint32_t(180) << 16) | (uint32_t(0)   << 8) | 0;   // rot
+uint32_t currentTextColor = textColorBase;
+uint32_t lastBeatFlashMs  = 0;
+const uint32_t beatFlashDurationMs = 80;
 
 // ----------------------------------------------------------
 // 5x5 Font + Laufschrift für "B123"
@@ -40,17 +43,62 @@ struct Glyph {
 };
 
 const Glyph glyphs[] = {
-  {'0', {0b11111, 0b10001, 0b10001, 0b10001, 0b11111}},
-  {'1', {0b00100, 0b01100, 0b00100, 0b00100, 0b01110}},
-  {'2', {0b11111, 0b00001, 0b11111, 0b10000, 0b11111}},
-  {'3', {0b11111, 0b00001, 0b11111, 0b00001, 0b11111}},
-  {'4', {0b10001, 0b10001, 0b11111, 0b00001, 0b00001}},
-  {'5', {0b11111, 0b10000, 0b11111, 0b00001, 0b11111}},
-  {'6', {0b11111, 0b10000, 0b11111, 0b10001, 0b11111}},
-  {'7', {0b11111, 0b00001, 0b00010, 0b00100, 0b00100}},
-  {'8', {0b11111, 0b10001, 0b11111, 0b10001, 0b11111}},
-  {'9', {0b11111, 0b10001, 0b11111, 0b00001, 0b11111}},
-  {'B', {0b11110, 0b10001, 0b11110, 0b10001, 0b11110}},
+  // schlanker 5x5-Font
+  {'0', {0b01110,
+         0b10001,
+         0b10001,
+         0b10001,
+         0b01110}},
+  {'1', {0b00100,
+         0b01100,
+         0b00100,
+         0b00100,
+         0b01110}},
+  {'2', {0b01110,
+         0b00001,
+         0b00110,
+         0b01000,
+         0b11111}},
+  {'3', {0b01110,
+         0b00001,
+         0b00110,
+         0b00001,
+         0b01110}},
+  {'4', {0b00010,
+         0b00110,
+         0b01010,
+         0b11111,
+         0b00010}},
+  {'5', {0b11111,
+         0b10000,
+         0b11110,
+         0b00001,
+         0b11110}},
+  {'6', {0b01110,
+         0b10000,
+         0b11110,
+         0b10001,
+         0b01110}},
+  {'7', {0b11111,
+         0b00001,
+         0b00010,
+         0b00100,
+         0b00100}},
+  {'8', {0b01110,
+         0b10001,
+         0b01110,
+         0b10001,
+         0b01110}},
+  {'9', {0b01110,
+         0b10001,
+         0b01111,
+         0b00001,
+         0b01110}},
+  {'B', {0b11100,
+         0b10010,
+         0b11100,
+         0b10010,
+         0b11100}},
 };
 
 const Glyph* findGlyph(char c) {
@@ -61,10 +109,10 @@ const Glyph* findGlyph(char c) {
 }
 
 // Scroll-Status
-String scrollText = "B000";
-int scrollPos = 0;           // Pixel-Offset von rechts nach links
+String scrollText = "B---";
+int scrollPos = 5;                // Pixel-Offset von rechts nach links
 uint32_t lastScrollMs = 0;
-const uint32_t scrollIntervalMs = 80;  // Scrollgeschwindigkeit
+const uint32_t scrollIntervalMs = 150;  // Scrollgeschwindigkeit
 
 void setScrollBPM(float bpm) {
   if (bpm <= 0.0f) {
@@ -73,7 +121,7 @@ void setScrollBPM(float bpm) {
     int bpmInt = (int)(bpm + 0.5f);
     scrollText = "B" + String(bpmInt);
   }
-  scrollPos = 5;
+  // scrollPos NICHT zurücksetzen -> kein Neustart der Laufschrift
 }
 
 void updateScroll(uint32_t nowMs, uint32_t color) {
@@ -113,7 +161,12 @@ void updateScroll(uint32_t nowMs, uint32_t color) {
 
   scrollPos--;
   if (scrollPos < -totalWidth) {
-    scrollPos = 5; // kontinuierlich wiederholen
+    // ein kompletter Durchlauf ist fertig
+    scrollPos = 5;
+    if (pendingBPM > 0.0f) {
+      setScrollBPM(pendingBPM);
+      pendingBPM = 0.0f;
+    }
   }
 }
 
@@ -143,6 +196,7 @@ void i2s_adc_init() {
   i2s_adc_enable(I2S_PORT);
 }
 
+// ----------------------------------------------------------
 void setup() {
   M5.begin(true, false, true);
   Serial.begin(115200);
@@ -203,59 +257,36 @@ void loop() {
   float norm = rms / 1500.0f;
   if (norm > 1.0f) norm = 1.0f;
   uint8_t rmsBright = (uint8_t)(norm * 255.0f);
+  (void)rmsBright; // derzeit ungenutzt
 
-  // Scroll-Text in Grundfarbe (grün)
-  uint32_t textColor = (uint32_t(0) << 16) | (uint32_t(180) << 8) | 0;
-  updateScroll(nowMs, textColor);
+  // Beat-Flash-Farbe ggf. zurück auf grün
+  if (currentTextColor == textColorBeat &&
+      (nowMs - lastBeatFlashMs) > beatFlashDurationMs) {
+    currentTextColor = textColorBase;
+  }
 
-  // Beat-Detection / BPM
+  // Laufschrift mit aktueller Textfarbe
+  updateScroll(nowMs, currentTextColor);
+
+  // Beat-Detection / BPM (nur letztes Intervall)
   if (onsetDetected) {
     uint32_t dt = nowMs - lastBeatTime;
+    if (lastBeatTime != 0 && dt > minBeatIntervalMs && dt < maxBeatIntervalMs) {
+      float bpm = 60000.0f / (float)dt;  // ms -> BPM
 
-    if (!haveFirstBeat) {
-      haveFirstBeat = true;
-      lastBeatTime = nowMs;
-      beatTimes[0] = nowMs;
-      beatIndex = 1;
-    } else {
-      if (dt > minBeatIntervalMs && dt < maxBeatIntervalMs) {
-        lastBeatTime = nowMs;
-        beatTimes[beatIndex] = nowMs;
-        beatIndex = (beatIndex + 1) % MAX_BEATS;
+      if (bpm >= 40.0f && bpm <= 220.0f) {
+        const float bpmAlpha = 0.3f;   // reagiert schnell
+        if (currentBPM <= 0.0f) currentBPM = bpm;
+        else currentBPM = bpmAlpha * currentBPM + (1.0f - bpmAlpha) * bpm;
 
-        int valid = 0;
-        uint32_t sumDt = 0;
-        for (int k = 0; k < MAX_BEATS; k++) {
-          int prev = (k - 1 + MAX_BEATS) % MAX_BEATS;
-          if (beatTimes[k] != 0 && beatTimes[prev] != 0) {
-            uint32_t dtk = beatTimes[k] - beatTimes[prev];
-            if (dtk > minBeatIntervalMs && dtk < maxBeatIntervalMs) {
-              sumDt += dtk;
-              valid++;
-            }
-          }
-        }
-
-        if (valid >= 2) {
-          float avgDt = (float)sumDt / valid;
-          float bpm = 60000.0f / avgDt;   // ms -> BPM
-
-          // nur sanft begrenzen, kein aggressives Falten
-          if (bpm < 40.0f || bpm > 220.0f) {
-            // ignorieren
-          } else {
-            const float bpmAlpha = 0.8f;
-            if (currentBPM <= 0.0f) currentBPM = bpm;
-            else currentBPM = bpmAlpha * currentBPM + (1.0f - bpmAlpha) * bpm;
-
-            setScrollBPM(currentBPM);
-          }
-        }
+        pendingBPM = currentBPM;
       }
     }
+    lastBeatTime = nowMs;
 
-    // Beat-Flash: Matrix kurz rot überblenden
-    M5.dis.fillpix(0xFF0000);
+    // Beat-Flash: Schriftfarbe kurz auf rot
+    currentTextColor = textColorBeat;
+    lastBeatFlashMs = nowMs;
   }
 
   static uint32_t lastPrint = 0;
